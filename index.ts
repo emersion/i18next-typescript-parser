@@ -1,12 +1,14 @@
-import { dirname } from 'node:path';
+import * as path from 'node:path';
+import * as fs from 'node:fs';
 import { fileURLToPath, URL } from 'node:url';
-import * as ts from 'typescript';
+import * as ts from 'typescript/sync';
+import * as tsast from 'typescript/ast';
 
 /**
  * An i18n syntax error, with file and line position.
  */
 class I18nSyntaxError extends Error {
-  constructor(file: ts.SourceFile, node: ts.Node, msg: string) {
+  constructor(file: tsast.SourceFile, node: tsast.Node, msg: string) {
     const pos = file.getLineAndCharacterOfPosition(node.pos);
     super(`${file.fileName}:${pos.line + 1}: ${msg}`);
   }
@@ -46,10 +48,10 @@ function keyToString({ namespace, key }: { namespace: string, key: string }) {
  * translation key if so.
  */
 function visitCallExpression(
-  checker: ts.TypeChecker,
+  checker: ts.Checker,
   extractedKeys: Map<string, Key>,
-  file: ts.SourceFile,
-  node: ts.CallExpression
+  file: tsast.SourceFile,
+  node: tsast.CallExpression
 ) {
   const symbol = checker.getSymbolAtLocation(node.expression);
   if (!symbol) {
@@ -58,7 +60,7 @@ function visitCallExpression(
 
   // Check whether a TFunction is being called
   const type = checker.getTypeOfSymbolAtLocation(symbol, node.expression);
-  if (type.symbol?.escapedName !== 'TFunction') {
+  if (type.getSymbol()?.escapedName !== 'TFunction') {
     return;
   }
   const typeArgs = checker.getTypeArguments(type as ts.TypeReference);
@@ -76,11 +78,11 @@ function visitCallExpression(
 
   // Extract the default namespace from the first generic type argument
   let defaultNamespace;
-  if (namespaceType.isStringLiteral()) {
+  if (namespaceType.isStringLiteralType()) {
     defaultNamespace = namespaceType.value;
   } else if (checker.isTupleType(namespaceType)) {
     const namespaceTypeArgs = checker.getTypeArguments(namespaceType as ts.TypeReference);
-    if (!namespaceTypeArgs[0]!.isStringLiteral()) {
+    if (!namespaceTypeArgs[0]!.isStringLiteralType()) {
       return;
     }
     defaultNamespace = namespaceTypeArgs[0]!.value;
@@ -90,7 +92,7 @@ function visitCallExpression(
 
   // Extract the key prefix from the second generic type argument
   let prefix;
-  if (prefixType.isStringLiteral()) {
+  if (prefixType.isStringLiteralType()) {
     prefix = prefixType.value;
   } else if (prefixType === checker.getUndefinedType()) {
     prefix = null;
@@ -109,16 +111,16 @@ function visitCallExpression(
 
   // Extract key(s) from the first function argument
   let keys;
-  if (ts.isStringLiteral(keyNode) || ts.isNoSubstitutionTemplateLiteral(keyNode)) {
+  if (tsast.isStringLiteral(keyNode) || tsast.isNoSubstitutionTemplateLiteral(keyNode)) {
     keys = [keyNode.text];
   } else {
     const keyType = checker.getTypeAtLocation(keyNode);
-    if (keyType.isStringLiteral()) {
+    if (keyType.isStringLiteralType()) {
       keys = [keyType.value];
-    } else if (keyType.isUnion()) {
+    } else if (keyType.isUnionType()) {
       keys = [];
-      for (const t of keyType.types) {
-        if (!t.isStringLiteral()) {
+      for (const t of keyType.getTypes()) {
+        if (!t.isStringLiteralType()) {
           return;
         }
         keys.push(t.value);
@@ -130,31 +132,38 @@ function visitCallExpression(
 
   // Extract the default namespace and key prefix from the options in the last
   // function argument
-  if (optionsNode && ts.isObjectLiteralExpression(optionsNode)) {
+  if (optionsNode && tsast.isObjectLiteralExpression(optionsNode)) {
     const optionsType = checker.getTypeAtLocation(optionsNode);
-    const nsSymbol = optionsType.symbol.members?.get(ts.escapeLeadingUnderscores('ns'));
+    const nsSymbol = optionsType.getSymbol()?.getMembers()?.get(tsast.escapeLeadingUnderscores('ns'));
     if (
       nsSymbol &&
-      nsSymbol.valueDeclaration &&
-      ts.isPropertyAssignment(nsSymbol.valueDeclaration) &&
-      ts.isStringLiteral(nsSymbol.valueDeclaration.initializer)
+      nsSymbol.valueDeclaration
     ) {
-      defaultNamespace = nsSymbol.valueDeclaration.initializer.text;
+      const valueDecl = nsSymbol.valueDeclaration.resolve()!;
+      if (tsast.isPropertyAssignment(valueDecl) &&
+        tsast.isStringLiteral(valueDecl.initializer)
+      ) {
+        defaultNamespace = valueDecl.initializer.text;
+      }
     }
 
     // The key prefix option is only valid if getFixedT() was called with a
     // prefix
-    const keyPrefixSymbol = optionsType.symbol.members?.get(
-      ts.escapeLeadingUnderscores('keyPrefix')
+    const keyPrefixSymbol = optionsType.getSymbol()?.getMembers()?.get(
+      tsast.escapeLeadingUnderscores('keyPrefix')
     );
     if (
       prefix &&
       keyPrefixSymbol &&
-      keyPrefixSymbol.valueDeclaration &&
-      ts.isPropertyAssignment(keyPrefixSymbol.valueDeclaration) &&
-      ts.isStringLiteral(keyPrefixSymbol.valueDeclaration.initializer)
+      keyPrefixSymbol.valueDeclaration
     ) {
-      prefix = keyPrefixSymbol.valueDeclaration.initializer.text;
+      const valueDecl = keyPrefixSymbol.valueDeclaration.resolve()!;
+      if (
+        tsast.isPropertyAssignment(valueDecl) &&
+        tsast.isStringLiteral(valueDecl.initializer)
+      ) {
+        prefix = valueDecl.initializer.text;
+      }
     }
   }
 
@@ -173,12 +182,12 @@ function visitCallExpression(
  * Recursively collect translation function calls inside a TypeScript AST node.
  */
 function visitNode(
-  checker: ts.TypeChecker,
+  checker: ts.Checker,
   extractedKeys: Map<string, Key>,
-  file: ts.SourceFile,
-  node: ts.Node
+  file: tsast.SourceFile,
+  node: tsast.Node
 ) {
-  if (ts.isCallExpression(node)) {
+  if (tsast.isCallExpression(node)) {
     visitCallExpression(checker, extractedKeys, file, node);
   }
 
@@ -215,27 +224,35 @@ export function extractKeys(options: ExtractKeysOptions = {}): Key[] {
     searchPath = process.cwd();
   }
 
-  const tsconfigPath = ts.findConfigFile(searchPath, ts.sys.fileExists, 'tsconfig.json');
+  let tsconfigPath: string | undefined;
+  if (fs.lstatSync(searchPath).isFile()) {
+    tsconfigPath = searchPath;
+  } else {
+    do {
+      const filename = path.join(searchPath, 'tsconfig.json');
+      if (fs.lstatSync(filename).isFile()) {
+        tsconfigPath = filename;
+        break;
+      }
+      const parent = path.dirname(searchPath);
+      if (parent === path.normalize(searchPath)) {
+        break;
+      }
+    } while (fs.lstatSync(searchPath).isDirectory());
+  }
   if (!tsconfigPath) {
     throw new Error('Failed to find tsconfig.json');
   }
-  const tsconfigFile = ts.readConfigFile(tsconfigPath, ts.sys.readFile);
-  const tsconfig = ts.parseJsonConfigFileContent(
-    tsconfigFile.config,
-    ts.sys,
-    dirname(tsconfigPath)
-  );
 
-  const program = ts.createProgram({
-    options: tsconfig.options,
-    rootNames: tsconfig.fileNames,
-    projectReferences: tsconfig.projectReferences!,
-  });
-  const checker = program.getTypeChecker();
+  using api = new ts.API();
+  const config = api.parseConfigFile(tsconfigPath);
+  using program = api.createProgram(config.fileNames, config.options);
+  const { checker } = program.getProject();
+  const filenames = program.getSourceFileNames()
 
-  const files = program.getSourceFiles();
   const extractedKeys = new Map<string, Key>();
-  for (const file of files) {
+  for (const filename of filenames) {
+    const file = program.getSourceFile(filename)!;
     visitNode(checker, extractedKeys, file, file);
   }
 
